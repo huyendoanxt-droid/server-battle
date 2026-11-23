@@ -402,6 +402,8 @@ function resolveTurn(room) {
 
   const defenderId = otherPlayer(room, primaryId).playerId;
   const attackLanded = !!(room.pendingActions[primaryId] && room.pendingActions[primaryId].correct);
+  const wasAOE = currentIsAOE(room);
+  const primarySkill = (room.pendingActions[primaryId] && room.pendingActions[primaryId].skill) || null; // 3D: tên chiêu bên chính chọn
   applyAttack(room, primaryId, defenderId, currentIsAOE(room));
 
   room.players.forEach(p => {
@@ -413,6 +415,11 @@ function resolveTurn(room) {
       submitted,                                   // có kịp trả lời trước 30s không
       correct: room.pendingActions[p.playerId].correct,
       attackLanded: wasPrimary && attackLanded,      // chỉ true nếu ĐÚNG là chính + trả lời đúng
+      // --- thêm cho bản 3D (trang cũ bỏ qua các trường này) ---
+      primaryId,                                     // ai ra đòn lượt này
+      primaryCorrect: attackLanded,                  // đòn có trúng không (cả 2 bên đều biết để phát hiệu ứng)
+      skill: primarySkill,                           // chiêu bên chính đã chọn (vd "fire_light", "thunder")
+      isAOE: wasAOE,
     });
   });
 
@@ -798,7 +805,9 @@ io.on("connection", socket => {
     const pid = socket.data.playerId;
     if (!pid || !getPlayer(room, pid) || room.pendingActions[pid]) return;
 
-    room.pendingActions[pid] = { correct: !!d.correct };
+    // 3D gửi kèm tên chiêu đã chọn (chỉ để 2 máy phát cùng hiệu ứng — KHÔNG ảnh hưởng sát thương)
+    const skill = typeof d.skill === "string" && /^[a-z_]{2,32}$/.test(d.skill) ? d.skill : null;
+    room.pendingActions[pid] = { correct: !!d.correct, skill };
     const [pidA, pidB] = room.players.map(p => p.playerId);
     if (room.pendingActions[pidA] && room.pendingActions[pidB]) resolveTurn(room);
   });
@@ -890,6 +899,7 @@ io.on("connection", socket => {
   });
 });
 require("./pkm_world_server")(io, { onlineUsers, statusOf });
+require("./pkm_world3d_server")(io, { onlineUsers, statusOf });   // bản đồ 3D theo lớp (3d-map.html)
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log("PKM server v3 listening on port " + PORT));
