@@ -42,6 +42,12 @@ const QUEUE_TIMEOUT_MS = 2 * 60 * 1000;         // chờ ghép ngẫu nhiên t�
 const RECONNECT_GRACE_MS = 60 * 1000;           // rớt mạng giữa trận: chờ nối lại
 const TEAM_SELECT_TIMEOUT_MS = 60 * 1000;       // thời gian chọn đội hình sau khi ghép
 const ANSWER_TIMEOUT_MS = 30 * 1000;            // mỗi lượt chờ tối đa/bên (từ 25s -> 30s)
+// --- Trận 1v1 của BẢN ĐỒ 3D (3d-pvp.js gửi team:submit kèm v3d:true; trang cũ không đổi) ---
+const V3D_TURN_MS = 35 * 1000;                  // bên CHÍNH có tối đa 35s/lượt (gồm cả làm lại khi sai + chọn chiêu)
+const V3D_MAX_ROUNDS = 12;                      // tối đa 12 vòng (mỗi vòng mỗi bên ra đòn 1 lần) rồi so máu
+const V3D_DMG_MULT = 1.4;                       // trận ngắn hơn nên đòn mạnh hơn (~7 đòn trúng là hạ)
+const V3D_GUARD = 0.5;                          // bên phòng thủ trả lời ĐÚNG trước khi đòn tới → chỉ nhận 50%
+const V3D_READY_WAIT_MS = 12 * 1000;            // chờ 2 máy tải xong sân đấu (battle:ready) tối đa 12s
 const CHALLENGE_TIMEOUT_MS = Number(process.env.CHALLENGE_TIMEOUT_MS) || 10 * 1000; // 10 GIÂY không phản hồi 1 lời mời = từ chối (không đổi)
 const CHALLENGE_COOLDOWN_MS = 2000;             // chống bấm gửi lời mời liên tục
 const FORCE_ACCEPT_AFTER_DECLINES = 10;         // từ chối/lờ đủ 10 LẦN (đếm dồn, không phải giây) mới bị gắn vé ép nhận lần kế
@@ -246,6 +252,7 @@ function otherPlayer(room, playerId) { return room.players.find(p => p.playerId 
 function clearRoomTimers(room) {
   if (room.teamSelectTimeout) clearTimeout(room.teamSelectTimeout);
   if (room.answerTimer) clearTimeout(room.answerTimer);
+  if (room.readyTimer) clearTimeout(room.readyTimer);
   Object.values(room.reconnectTimers || {}).forEach(t => clearTimeout(t));
 }
 
@@ -323,6 +330,11 @@ function publicState(room) {
     turnCounter: room.turnCounter,
     isAOE: currentIsAOE(room),
     primaryId: primaryPlayerId(room),
+    ...(room.v3d ? {
+      v3d: true, maxRounds: V3D_MAX_ROUNDS, live: !!room.v3dStarted,
+      deadlineIn: room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : V3D_TURN_MS,
+      guardedBy: Object.keys(room.pendingActions || {}).filter(pid => pid !== primaryPlayerId(room) && room.pendingActions[pid].correct),
+    } : {}),
     teams: { [pidA]: tA.units, [pidB]: tB.units },
     activeIdx: { [pidA]: tA.activeIdx, [pidB]: tB.activeIdx },
   };
@@ -340,6 +352,8 @@ function advanceActiveIdx(team) {
 function applyAttack(room, attackerId, defenderId, isAOE) {
   const action = room.pendingActions[attackerId];
   if (!action || !action.correct) return;
+  // bản 3D: đòn mạnh hơn, bên thủ trả lời đúng kịp thì đỡ được một nửa
+  const k = room.v3d ? V3D_DMG_MULT * (room.pendingActions[defenderId] && room.pendingActions[defenderId].correct ? V3D_GUARD : 1) : 1;
   const atkTeam = room.teams[attackerId];
   const defTeam = room.teams[defenderId];
   const attacker = atkTeam.units[atkTeam.activeIdx];
@@ -348,13 +362,13 @@ function applyAttack(room, attackerId, defenderId, isAOE) {
   if (isAOE) {
     defTeam.units.forEach(u => {
       if (!u.alive) return;
-      u.hp = Math.max(0, u.hp - computeDamage(attacker, u, true));
+      u.hp = Math.max(0, u.hp - Math.round(computeDamage(attacker, u, true) * k));
       if (u.hp <= 0) u.alive = false;
     });
   } else {
     const target = defTeam.units[defTeam.activeIdx];
     if (target && target.alive) {
-      target.hp = Math.max(0, target.hp - computeDamage(attacker, target, false));
+      target.hp = Math.max(0, target.hp - Math.round(computeDamage(attacker, target, false) * k));
       if (target.hp <= 0) target.alive = false;
     }
   }
@@ -378,9 +392,11 @@ function currentIsAOE(room) { return Math.floor(room.turnCounter / 2) % 2 === 1;
 function scheduleAnswerTimeout(room) {
   if (room.answerTimer) clearTimeout(room.answerTimer);
   room.pendingActions = {};
+  const ms = room.v3d ? V3D_TURN_MS : ANSWER_TIMEOUT_MS;
+  room.turnDeadline = Date.now() + ms;
   room.answerTimer = setTimeout(() => {
     try { resolveTurn(room); } catch (e) { console.error("[resolveTurn timeout]", e); }
-  }, ANSWER_TIMEOUT_MS);
+  }, ms);
 }
 
 // Lượt chỉ được xử lý khi CẢ 2 bên đã trả lời (hoặc hết 30s). Chỉ câu trả lời
@@ -420,16 +436,32 @@ function resolveTurn(room) {
       primaryCorrect: attackLanded,                  // đòn có trúng không (cả 2 bên đều biết để phát hiệu ứng)
       skill: primarySkill,                           // chiêu bên chính đã chọn (vd "fire_light", "thunder")
       isAOE: wasAOE,
+      guarded: !!(room.v3d && attackLanded && room.pendingActions[defenderId].correct), // 3D: bên thủ đã đỡ ½
     });
   });
 
   room.turnCounter += 1;
   room.pendingActions = {};
 
-  const winner = checkWinner(room);
+  let winner = checkWinner(room), reason = winner === "draw" ? "draw" : "hp_zero";
+  // 3D: hết 12 vòng mà chưa ai gục → bên còn nhiều % máu hơn thắng
+  if (!winner && room.v3d && room.turnCounter >= V3D_MAX_ROUNDS * 2) {
+    const pct = pid => { const u = room.teams[pid].units; return u.reduce((s, x) => s + x.hp, 0) / (u.reduce((s, x) => s + x.maxHp, 0) || 1); };
+    const [pA, pB] = room.players.map(p => p.playerId), a = pct(pA), b = pct(pB);
+    winner = Math.abs(a - b) < 0.005 ? "draw" : a > b ? pA : pB;
+    reason = winner === "draw" ? "draw" : "rounds";
+  }
+  if (!winner) scheduleAnswerTimeout(room);       // đặt hạn lượt mới TRƯỚC khi gửi state (để state có deadlineIn đúng)
   broadcastState(room);
-  if (winner) endRoom(room, winner === "draw" ? null : winner, winner === "draw" ? "draw" : "hp_zero");
-  else scheduleAnswerTimeout(room);
+  if (winner) endRoom(room, winner === "draw" ? null : winner, reason);
+}
+// 3D: cả 2 máy đã dựng xong sân đấu → mới bắt đầu tính giờ lượt đầu
+function startV3dTurns(room) {
+  if (room.ended || room.v3dStarted) return;
+  room.v3dStarted = true;
+  if (room.readyTimer) { clearTimeout(room.readyTimer); room.readyTimer = null; }
+  scheduleAnswerTimeout(room);
+  broadcastState(room);
 }
 
 // ===================== HIỆN DIỆN =====================
@@ -783,6 +815,7 @@ io.on("connection", socket => {
     const clean = d.team.slice(0, room.unitsAllowed).map(sanitizeUnit).filter(Boolean);
     if (clean.length !== room.unitsAllowed) return; // bắt buộc đủ số con để công bằng
     me.rawTeam = clean;
+    me.v3d = d.v3d === true;
 
     if (room.players.every(p => p.rawTeam)) {
       if (room.teamSelectTimeout) clearTimeout(room.teamSelectTimeout);
@@ -791,9 +824,26 @@ io.on("connection", socket => {
       const [pA, pB] = room.players;
       io.to(pA.socketId).emit("battle:start", { myTeam: room.teams[pA.playerId].units, oppTeam: room.teams[pB.playerId].units });
       io.to(pB.socketId).emit("battle:start", { myTeam: room.teams[pB.playerId].units, oppTeam: room.teams[pA.playerId].units });
-      broadcastState(room);
-      scheduleAnswerTimeout(room);
+      room.v3d = room.players.every(p => p.v3d);
+      if (room.v3d) {
+        room.ready = {};
+        broadcastState(room);
+        room.readyTimer = setTimeout(() => startV3dTurns(room), V3D_READY_WAIT_MS);
+      } else {
+        broadcastState(room);
+        scheduleAnswerTimeout(room);
+      }
     }
+  });
+
+  // ---------- 3D: máy đã dựng xong sân đấu ----------
+  on(socket, "battle:ready", d => {
+    const room = d && rooms.get(d.roomId);
+    if (!room || room.ended || room.phase !== "battle" || !room.v3d || room.v3dStarted) return;
+    const pid = socket.data.playerId;
+    if (!getPlayer(room, pid)) return;
+    room.ready[pid] = true;
+    if (room.players.every(p => room.ready[p.playerId])) startV3dTurns(room);
   });
 
   // ---------- TRẢ LỜI CÂU HỎI (chỉ gửi đúng/sai) ----------
@@ -808,6 +858,14 @@ io.on("connection", socket => {
     // 3D gửi kèm tên chiêu đã chọn (chỉ để 2 máy phát cùng hiệu ứng — KHÔNG ảnh hưởng sát thương)
     const skill = typeof d.skill === "string" && /^[a-z_]{2,32}$/.test(d.skill) ? d.skill : null;
     room.pendingActions[pid] = { correct: !!d.correct, skill };
+    if (room.v3d) {
+      if (!room.v3dStarted) { delete room.pendingActions[pid]; return; }
+      // 3D: bên CHÍNH trả lời là ra đòn NGAY, không chờ bên kia.
+      // Bên THỦ trả lời đúng trước khi đòn tới → đỡ ½ (báo cho cả 2 máy thấy khiên).
+      if (pid === primaryPlayerId(room)) resolveTurn(room);
+      else io.to(room.roomId).emit("pvp:guard", { turnCounter: room.turnCounter, playerId: pid, correct: !!d.correct });
+      return;
+    }
     const [pidA, pidB] = room.players.map(p => p.playerId);
     if (room.pendingActions[pidA] && room.pendingActions[pidB]) resolveTurn(room);
   });
@@ -899,7 +957,7 @@ io.on("connection", socket => {
   });
 });
 require("./pkm_world_server")(io, { onlineUsers, statusOf });
-require("./pkm_world3d_server")(io, { onlineUsers, statusOf });   // bản đồ 3D theo lớp (3d-map.html)
+require("./pkm_world3d_server")(io, { onlineUsers, statusOf, filterProfanity });   // bản đồ 3D theo lớp (3d-map.html)
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log("PKM server v3 listening on port " + PORT));

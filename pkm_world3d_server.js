@@ -25,8 +25,16 @@
 
 module.exports = function attachWorld3D(io, ctx) {
   const { onlineUsers, statusOf } = ctx;
+  const filter = typeof ctx.filterProfanity === "function" ? ctx.filterProfanity : (t => t);
+  const CHAT_MAX_LEN = 80;
+  const CHAT_GAP_MS = 1500;                        // chống gửi dồn: tối thiểu 1,5 giây/tin
+  const CHAT_PER_MIN = 20;                         // và tối đa 20 tin/phút/người
 
-  const MAPS = ["2", "3", "4", "5", "6"];          // phải khớp REGIONS trong 3d-data.js
+  const MAPS = ["2", "3", "4", "5", "6", "world"]; // "world" = thế giới mở (3d-game.html), còn lại = bản đồ cũ theo lớp
+  // Thế giới mở: chung 1 phòng cho mọi lớp, NỐI VÒNG 960 m; chỉ gửi vị trí của người ở gần (đỡ tải mạng)
+  const WORLD_SIZE = 960, AOI_R = 110, WORLD_MAX = 400;
+  const wwrap = v => { const m = (v + WORLD_SIZE / 2) % WORLD_SIZE; return (m < 0 ? m + WORLD_SIZE : m) - WORLD_SIZE / 2; };
+  const wnear = (a, b) => Math.hypot(wwrap(a.x - b.x), wwrap(a.z - b.z)) < AOI_R;
   const TICK_MS = Number(process.env.W3_TICK_MS) || 150;
   const ROOM_MAX = Number(process.env.W3_ROOM_MAX) || 150;
   const FX_PER_SEC = Number(process.env.W3_FX_PER_SEC) || 6;
@@ -52,7 +60,21 @@ module.exports = function attachWorld3D(io, ctx) {
   const pub = m => ({
     sid: m.sid, playerId: m.playerId, name: m.name, className: m.className, pkmId: m.pkmId,
     x: r1(m.x), z: r1(m.z), ry: r1(m.ry), status: m.lastStatus, fight: m.fight || null,
+    look: m.look || null, act: m.act || null,
   });
+  // Ngoại hình nhân vật 3D: chỉ nhận vài số nhỏ (giới tính, màu da, màu tóc, kiểu tóc)
+  // trang phục: { ô: hạng 1..6 } — chỉ nhận 8 ô đã biết
+  const GEAR_SLOTS = ["helmet", "armor", "cloak", "gloves", "belt", "shoes", "earring", "weapon"];
+  const cleanEq = e => {
+    const o = {};
+    if (e && typeof e === "object") for (const k of GEAR_SLOTS) { const n = num(e[k], 0, 6, 0) | 0; if (n) o[k] = n; }
+    return o;
+  };
+  const cleanLook = l => (l && typeof l === "object") ? {
+    g: l.g === "f" ? "f" : "m", skin: num(l.skin, 0, 7, 0) | 0, hair: num(l.hair, 0, 11, 0) | 0, style: num(l.style, 0, 5, 0) | 0,
+    eq: cleanEq(l.eq),
+  } : null;
+  const ACT_RE = /^[a-z_]{2,16}$/;
   const counts = () => Object.fromEntries(MAPS.map(k => [k, rooms.get(k) ? rooms.get(k).size : 0]));
 
   function removeMember(m, notify = true) {
@@ -95,15 +117,15 @@ module.exports = function attachWorld3D(io, ctx) {
       const pid = socket.data.playerId;
       const user = pid && onlineUsers.get(pid);
       if (!user || user.socketId !== socket.id) return reply({ ok: false, reason: "no_hello" });
-      const key = str(d.map, 4);
+      const key = str(d.map, 8);
       if (!MAPS.includes(key)) return reply({ ok: false, reason: "no_map" });
       const old = memberOf.get(pid);
       const w0 = rooms.get(key);
-      if (w0 && w0.size >= ROOM_MAX && !(old && old.room === key)) return reply({ ok: false, reason: "full" });
+      if (w0 && w0.size >= (key === "world" ? WORLD_MAX : ROOM_MAX) && !(old && old.room === key)) return reply({ ok: false, reason: "full" });
       if (old) removeMember(old);
       const m = {
         sid: nextSid++, playerId: pid, name: user.name, className: user.className,
-        pkmId: num(d.pkmId, 0, MAX_PKM_ID, 25),
+        pkmId: num(d.pkmId, 0, MAX_PKM_ID, 25), look: cleanLook(d.look), act: null,
         x: num(d.x, -COORD, COORD, 0), z: num(d.z, -COORD, COORD, 0), ry: num(d.ry, -10, 10, 0),
         room: key, socketId: socket.id, dirty: false, lastMoveAt: 0,
         lastStatus: statusOf(user), fight: null, fxWin: 0, fxCount: 0,
@@ -133,6 +155,29 @@ module.exports = function attachWorld3D(io, ctx) {
       io.to(sockRoom(m.room)).emit("w3:avatar", { sid: m.sid, pkmId: m.pkmId });
     });
 
+    // Đổi ngoại hình nhân vật
+    safe(socket, "w3:look", d => {
+      const m = me(socket); if (!m || !d) return;
+      const now = Date.now();
+      if (now - (m.lookAt || 0) < 1000) return;
+      m.lookAt = now; m.look = cleanLook(d);
+      socket.to(sockRoom(m.room)).emit("w3:look", { sid: m.sid, look: m.look });
+    });
+
+    // Hoạt động (nhảy, ngồi, hát…): chỉ gửi cho người ở gần (thế giới chung) — giới hạn 2 lần/giây
+    safe(socket, "w3:act", d => {
+      const m = me(socket); if (!m || !d) return;
+      const now = Date.now();
+      if (now - (m.actAt || 0) < 450) return;
+      m.actAt = now;
+      const a = typeof d.a === "string" && ACT_RE.test(d.a) ? d.a : null;
+      m.act = a;
+      const msg = { sid: m.sid, a };
+      const w = rooms.get(m.room); if (!w) return;
+      if (m.room === "world") { for (const x of w.values()) if (x !== m && wnear(x, m)) io.to(x.socketId).emit("w3:act", msg); }
+      else socket.to(sockRoom(m.room)).emit("w3:act", msg);
+    });
+
     // Cảnh đánh quái (cách B): chỉ chuyển tiếp cho người cùng map, có giới hạn tần suất
     safe(socket, "w3:fx", d => {
       const m = me(socket); if (!m) return;
@@ -143,6 +188,29 @@ module.exports = function attachWorld3D(io, ctx) {
       if (o.k === "start") m.fight = { wid: o.wid, x: o.x, z: o.z, stars: o.stars, kind: o.kind, label: o.label };
       if (o.k === "end") m.fight = null;
       socket.to(sockRoom(m.room)).emit("w3:fx", { sid: m.sid, ...o });
+    });
+
+    // Chat trong map: không có "to" → cả map thấy (hiện bong bóng trên đầu);
+    // có "to" (sid) → nhắn riêng, chỉ người nhận + người gửi thấy.
+    safe(socket, "w3:chat", d => {
+      const m = me(socket); if (!m || !d) return;
+      const now = Date.now();
+      if (now - (m.chatAt || 0) < CHAT_GAP_MS) return socket.emit("w3:chat_err", { reason: "fast" });
+      if (now - (m.chatWin || 0) > 60000) { m.chatWin = now; m.chatN = 0; }
+      if (++m.chatN > CHAT_PER_MIN) return socket.emit("w3:chat_err", { reason: "limit" });
+      const raw = str(d.text, CHAT_MAX_LEN).replace(/[\u0000-\u001f]/g, " ");
+      if (!raw) return;
+      m.chatAt = now;
+      const msg = { sid: m.sid, name: m.name, text: filter(raw), t: now };
+      const toSid = Number(d.to) || 0;
+      if (toSid) {
+        const w = rooms.get(m.room);
+        const target = w && [...w.values()].find(x => x.sid === toSid);
+        if (!target) return socket.emit("w3:chat_err", { reason: "gone" });
+        msg.to = toSid; msg.toName = target.name;
+        io.to(target.socketId).emit("w3:chat", msg);
+        socket.emit("w3:chat", msg);
+      } else io.to(sockRoom(m.room)).emit("w3:chat", msg);
     });
 
     // Số người trên từng map (nút chọn lớp)
@@ -159,15 +227,35 @@ module.exports = function attachWorld3D(io, ctx) {
     try {
       for (const [key, w] of rooms) {
         const moved = [];
+        const movedM = [];
         for (const m of w.values()) {
           if (!m.dirty) continue;
           m.dirty = false;
-          moved.push([m.sid, r1(m.x), r1(m.z), r1(m.ry)]);
+          moved.push([m.sid, r1(m.x), r1(m.z), r1(m.ry)]); movedM.push(m);
         }
-        if (moved.length) io.to(sockRoom(key)).volatile.emit("w3:tick", moved);
+        if (!moved.length) continue;
+        if (key !== "world") { io.to(sockRoom(key)).volatile.emit("w3:tick", moved); continue; }
+        // thế giới mở: mỗi người chỉ nhận vị trí của người ở gần
+        for (const r of w.values()) {
+          const mine = [];
+          for (let i = 0; i < movedM.length; i++) if (movedM[i] !== r && wnear(movedM[i], r)) mine.push(moved[i]);
+          if (mine.length) io.to(r.socketId).volatile.emit("w3:tick", mine);
+        }
       }
     } catch (e) { console.error("[w3 tick]", e); }
   }, TICK_MS);
+
+  // Thế giới mở: 2 giây/lần gửi lại vị trí mọi người ở gần (người đứng yên vẫn hiện đúng chỗ khi mình đi tới)
+  setInterval(() => {
+    try {
+      const w = rooms.get("world"); if (!w || w.size < 2) return;
+      for (const r of w.values()) {
+        const near = [];
+        for (const m of w.values()) if (m !== r && wnear(m, r)) near.push([m.sid, r1(m.x), r1(m.z), r1(m.ry)]);
+        if (near.length) io.to(r.socketId).volatile.emit("w3:tick", near);
+      }
+    } catch (e) { console.error("[w3 aoi]", e); }
+  }, 2000);
 
   // 1 giây/lần: cập nhật trạng thái (rảnh / đang đấu…) + dọn người đã offline
   setInterval(() => {
