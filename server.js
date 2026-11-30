@@ -50,24 +50,17 @@ const V3D_GUARD = 0.5;
 // Hạng chiêu (bản 3D) — PHẢI khớp exercises/3d/3d-data-skills.js
 //   tên chiêu kết thúc bằng _light/_medium/_heavy/_mega; chiêu chung (tackle, thunder…) = như chiêu nhẹ
 const V3D_TIER_DMG = { light: 1, medium: 1.3, heavy: 1.6, mega: 2.2 };
-const V3D_MEDIUM_CD = 2, V3D_HEAVY_STREAK = 3, V3D_MEGA_STREAK = 5, V3D_MEGA_PER_BATTLE = 1;
+const V3D_CD = { light: 1, medium: 2, heavy: 3, mega: 4 };  // HỒI CHIÊU (lượt) — chiêu chung = như "light" = 1. Khớp TIER_RULES ở 3d-data-skills.js
 const skillTier = id => { const m = /_(light|medium|heavy|mega)$/.exec(id || ""); return m ? m[1] : "light"; };
-/** Kiểm tra + ghi nhận chiêu bên CHÍNH chọn. Trả { skill, mult }. Chiêu không hợp lệ → đổi thành đòn thường */
+/** Kiểm tra + ghi nhận chiêu bên CHÍNH chọn. Trả { skill, mult }. Chiêu đang hồi → đổi thành đòn thường */
 function v3dUseSkill(room, pid, skill, correct) {
-  const st = (room.v3dSk = room.v3dSk || {})[pid] || (room.v3dSk[pid] = { streak: 0, cd: {}, megaUsed: 0 });
-  // mỗi lượt ra đòn của mình: hồi chiêu vừa giảm 1
+  const st = (room.v3dSk = room.v3dSk || {})[pid] || (room.v3dSk[pid] = { cd: {} });
+  // mỗi lượt ra đòn của mình: mọi chiêu đang hồi giảm 1
   Object.keys(st.cd).forEach(k => { st.cd[k] = Math.max(0, st.cd[k] - 1); if (!st.cd[k]) delete st.cd[k]; });
-  if (!correct) { st.streak = 0; return { skill, mult: 1 }; }
-  st.streak += 1;                                         // câu đúng lượt này cũng được tính
+  if (!correct) return { skill, mult: 1 };
   const tier = skillTier(skill);
-  let ok = true;
-  if (tier === "medium" && st.cd[skill]) ok = false;
-  if (tier === "heavy" && st.streak < V3D_HEAVY_STREAK) ok = false;
-  if (tier === "mega" && (st.streak < V3D_MEGA_STREAK || st.megaUsed >= V3D_MEGA_PER_BATTLE)) ok = false;
-  if (!ok) return { skill: "tackle", mult: 1 };
-  if (tier === "medium") st.cd[skill] = V3D_MEDIUM_CD;
-  if (tier === "heavy") st.streak = 0;
-  if (tier === "mega") { st.streak = 0; st.megaUsed += 1; }
+  if (st.cd[skill]) return { skill: "tackle", mult: 1 };
+  st.cd[skill] = (V3D_CD[tier] || 1) + 1;                // +1 vì lượt sau trừ 1 trước khi xét → khoá đúng N lượt
   return { skill, mult: V3D_TIER_DMG[tier] || 1 };
 }                          // bên phòng thủ trả lời ĐÚNG trước khi đòn tới → chỉ nhận 50%
 const V3D_READY_WAIT_MS = 12 * 1000;            // chờ 2 máy tải xong sân đấu (battle:ready) tối đa 12s
@@ -462,7 +455,7 @@ function resolveTurn(room) {
       skill: primarySkill,                           // chiêu bên chính đã chọn (vd "fire_light", "thunder")
       isAOE: wasAOE,
       guarded: !!(room.v3d && attackLanded && room.pendingActions[defenderId].correct), // 3D: bên thủ đã đỡ ½
-      sk: room.v3d ? ((room.v3dSk || {})[p.playerId] || { streak: 0, cd: {}, megaUsed: 0 }) : undefined, // 3D: chuỗi đúng / hồi chiêu của người nhận
+      sk: room.v3d ? ((room.v3dSk || {})[p.playerId] || { cd: {} }) : undefined, // 3D: hồi chiêu của người nhận
     });
   });
 
