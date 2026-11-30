@@ -19,6 +19,16 @@
  * chuyển, gửi kiểu volatile (mạng yếu thì bỏ gói cũ). Sự kiện đánh quái bị
  * giới hạn W3_FX_PER_SEC (mặc định 6) gói/giây/người.
  * Biến môi trường: W3_TICK_MS, W3_ROOM_MAX (mặc định 150), W3_FX_PER_SEC
+ *
+ * BẠN BÈ / NHÓM / CHAT 3 KÊNH (28/11/2026):
+ *  - Danh sách bạn lưu ở Firebase (máy học sinh tự đọc/ghi, collection pkm_friends). Máy gửi lên server
+ *    danh sách "khoá" bạn của mình (w3:friends) để server biết ai là bạn ai → nhắn riêng chỉ khi 2 bên là bạn.
+ *    Khoá = "<tên viết thường>-<lớp>" (giống id hồ sơ pokemonsuper).
+ *  - w3:presence: hỏi bạn nào đang online, ở đâu.
+ *  - Chat: kênh "world" (cả thế giới, như cũ) · "friend" (nhắn riêng 1 bạn, cả khi ở xa) · "party" (cả nhóm).
+ *  - Nhóm tối đa 2 người (chốt 28/11: đánh cùng đỡ lâu): mời / nhận / rời / mời ra (trưởng nhóm). Mất mạng 60 giây mới bị rời nhóm.
+ *    Mỗi giây gửi vị trí các bạn cùng nhóm (bản đồ nhỏ + đi theo trưởng nhóm).
+ *  - Cùng nhóm đánh quái: w3:coop:* chuyển tiếp lời mời / trạng thái trận giữa các máy cùng nhóm.
  * ============================================================
  */
 "use strict";
@@ -44,6 +54,8 @@ module.exports = function attachWorld3D(io, ctx) {
   const FX_KINDS = new Set(["start", "skill", "throw", "end"]);
   const SKILL_RE = /^[a-z_]{2,32}$/;
 
+  const keyOf = (name, cls) => `${String(name || "").toLowerCase().trim()}-${cls || "0"}`;
+  const byKey = new Map();    // khoá bạn bè -> member (đang ở thế giới 3D)
   const rooms = new Map();    // mapKey -> Map(playerId -> member)
   const memberOf = new Map(); // playerId -> member
   let nextSid = 1;
@@ -81,6 +93,7 @@ module.exports = function attachWorld3D(io, ctx) {
     const w = rooms.get(m.room);
     if (w) { w.delete(m.playerId); if (w.size === 0) rooms.delete(m.room); }
     if (memberOf.get(m.playerId) === m) memberOf.delete(m.playerId);
+    if (byKey.get(m.key) === m) byKey.delete(m.key);
     const sock = io.sockets.sockets.get(m.socketId);
     if (sock) sock.leave(sockRoom(m.room));
     if (notify) io.to(sockRoom(m.room)).emit("w3:leave", { sid: m.sid });
@@ -109,6 +122,54 @@ module.exports = function attachWorld3D(io, ctx) {
     return o;
   }
 
+  // ───────── NHÓM (tối đa 3) ─────────
+  const PARTY_MAX = 2, PARTY_INV_MS = 30000, PARTY_OFF_MS = 60000;
+  const parties = new Map();  // id -> { id, leader: pid, members: [pid], invAt: Map(pid->t), off: Map(pid->t), names: Map(pid->{name,cls}) }
+  const partyOf = new Map();  // pid -> party id
+  let nextParty = 1;
+  const partyOfPid = pid => { const id = partyOf.get(pid); return id ? parties.get(id) : null; };
+  const keyOfPid = pid => { const x = memberOf.get(pid); if (x) return x.key; const u = onlineUsers.get(pid); return u ? keyOf(u.name, u.className) : String(pid); };
+  function newParty(pid) {
+    const P = { id: nextParty++, leader: pid, members: [pid], invAt: new Map(), off: new Map() };
+    parties.set(P.id, P); partyOf.set(pid, P.id);
+    return P;
+  }
+  function partyState(P) {
+    return {
+      id: P.id, leader: keyOfPid(P.leader), max: PARTY_MAX,
+      members: P.members.map(pid => {
+        const x = memberOf.get(pid), u = onlineUsers.get(pid);
+        return x ? { key: x.key, name: x.name, cls: x.className, sid: x.sid, pkmId: x.pkmId, on: true, w: x.room === "world", x: r1(x.x), z: r1(x.z), st: x.lastStatus }
+          : { key: keyOfPid(pid), name: u ? u.name : String(pid).split("|").pop(), cls: u ? u.className : null, on: false };
+      }),
+      pending: [...P.invAt.keys()].length,
+    };
+  }
+  function pushParty(P) {
+    const st = partyState(P);
+    for (const pid of P.members) { const x = memberOf.get(pid); if (x) io.to(x.socketId).emit("w3:party", st); }
+  }
+  function noteParty(P, text) { for (const pid of P.members) { const x = memberOf.get(pid); if (x) io.to(x.socketId).emit("w3:party:note", { text }); } }
+  function leaveParty(pid, why) {
+    const P = partyOfPid(pid); if (!P) return;
+    P.members = P.members.filter(p => p !== pid); partyOf.delete(pid); P.off.delete(pid);
+    const x = memberOf.get(pid);
+    if (x) io.to(x.socketId).emit("w3:party", null);
+    const name = x ? x.name : String(pid).split("|").pop();
+    if (x && why === "kicked") io.to(x.socketId).emit("w3:party:note", { text: "Bạn đã được mời ra khỏi nhóm." });
+    if (P.members.length < 2) {
+      // còn 1 người → giải tán
+      for (const p of P.members) { partyOf.delete(p); const y = memberOf.get(p); if (y) { io.to(y.socketId).emit("w3:party", null); io.to(y.socketId).emit("w3:party:note", { text: `${name} đã rời nhóm — nhóm giải tán.` }); } }
+      parties.delete(P.id);
+      return;
+    }
+    if (P.leader === pid) P.leader = P.members[0];
+    noteParty(P, why === "off" ? `${name} mất kết nối, đã rời nhóm.` : why === "kicked" ? `${name} đã ra khỏi nhóm.` : `${name} đã rời nhóm.`);
+    pushParty(P);
+  }
+  /** Vào lại thế giới 3D (đổi map / mạng chập chờn) → gửi lại trạng thái nhóm */
+  function partyRejoin(m) { const P = partyOfPid(m.playerId); if (P) { P.off.delete(m.playerId); pushParty(P); } }
+
   io.on("connection", socket => {
     // Vào map 3D của 1 lớp. ack({ ok, map, you, members, counts })
     safe(socket, "w3:join", (d, ack) => {
@@ -132,10 +193,13 @@ module.exports = function attachWorld3D(io, ctx) {
       };
       let w = rooms.get(key);
       if (!w) { w = new Map(); rooms.set(key, w); }
-      w.set(pid, m); memberOf.set(pid, m);
+      m.key = keyOf(m.name, m.className);
+      m.friends = old && old.friends ? old.friends : new Set();
+      w.set(pid, m); memberOf.set(pid, m); byKey.set(m.key, m);
       socket.join(sockRoom(key));
       socket.to(sockRoom(key)).emit("w3:enter", pub(m));
-      reply({ ok: true, map: key, you: pub(m), members: [...w.values()].filter(x => x !== m).map(pub), counts: counts() });
+      reply({ ok: true, map: key, you: pub(m), members: [...w.values()].filter(x => x !== m).map(pub), counts: counts(), key: m.key });
+      partyRejoin(m);
     });
 
     safe(socket, "w3:leave", () => { const m = me(socket); if (m) removeMember(m); });
@@ -190,8 +254,7 @@ module.exports = function attachWorld3D(io, ctx) {
       socket.to(sockRoom(m.room)).emit("w3:fx", { sid: m.sid, ...o });
     });
 
-    // Chat trong map: không có "to" → cả map thấy (hiện bong bóng trên đầu);
-    // có "to" (sid) → nhắn riêng, chỉ người nhận + người gửi thấy.
+    // Chat 3 kênh: ch = "world" (mặc định, cả map/thế giới) · "friend" (to = sid hoặc toKey, chỉ khi 2 bên là bạn) · "party"
     safe(socket, "w3:chat", d => {
       const m = me(socket); if (!m || !d) return;
       const now = Date.now();
@@ -200,17 +263,108 @@ module.exports = function attachWorld3D(io, ctx) {
       if (++m.chatN > CHAT_PER_MIN) return socket.emit("w3:chat_err", { reason: "limit" });
       const raw = str(d.text, CHAT_MAX_LEN).replace(/[\u0000-\u001f]/g, " ");
       if (!raw) return;
-      m.chatAt = now;
-      const msg = { sid: m.sid, name: m.name, text: filter(raw), t: now };
-      const toSid = Number(d.to) || 0;
-      if (toSid) {
-        const w = rooms.get(m.room);
-        const target = w && [...w.values()].find(x => x.sid === toSid);
+      const msg = { sid: m.sid, key: m.key, name: m.name, cls: m.className, text: filter(raw), t: now, ch: "world" };
+      const toSid = Number(d.to) || 0, toKey = str(d.toKey, 60);
+      if (d.ch === "party") {
+        const P = partyOfPid(m.playerId);
+        if (!P) return socket.emit("w3:chat_err", { reason: "no_party" });
+        m.chatAt = now; msg.ch = "party";
+        for (const pid of P.members) { const x = memberOf.get(pid); if (x) io.to(x.socketId).emit("w3:chat", msg); }
+      } else if (toSid || toKey || d.ch === "friend") {
+        const target = toKey ? byKey.get(toKey) : [...memberOf.values()].find(x => x.sid === toSid);
         if (!target) return socket.emit("w3:chat_err", { reason: "gone" });
-        msg.to = toSid; msg.toName = target.name;
+        if (!m.friends.has(target.key) || !target.friends.has(m.key)) return socket.emit("w3:chat_err", { reason: "not_friend" });
+        m.chatAt = now;
+        Object.assign(msg, { ch: "friend", to: target.sid, toKey: target.key, toName: target.name });
         io.to(target.socketId).emit("w3:chat", msg);
         socket.emit("w3:chat", msg);
-      } else io.to(sockRoom(m.room)).emit("w3:chat", msg);
+      } else { m.chatAt = now; io.to(sockRoom(m.room)).emit("w3:chat", msg); }
+    });
+
+    // ── Bạn bè: danh sách khoá bạn (máy tự đọc từ Firebase rồi báo lên) ──
+    safe(socket, "w3:friends", d => {
+      const m = me(socket); if (!m || !d || !Array.isArray(d.keys)) return;
+      m.friends = new Set(d.keys.slice(0, 40).map(k => str(k, 60)).filter(Boolean));
+    });
+    // Ai trong danh sách đang online, ở đâu. ack([{ key, on, where, sid, st, x, z }])
+    safe(socket, "w3:presence", (d, ack) => {
+      if (typeof ack !== "function" || !d || !Array.isArray(d.keys)) return;
+      const keys = d.keys.slice(0, 40).map(k => str(k, 60));
+      const online2d = new Map();
+      for (const u of onlineUsers.values()) if (u.connected) online2d.set(keyOf(u.name, u.className), u);
+      ack(keys.map(k => {
+        const x = byKey.get(k);
+        if (x) return { key: k, on: true, where: x.room === "world" ? "3d" : "map", sid: x.sid, st: x.lastStatus, x: r1(x.x), z: r1(x.z), name: x.name };
+        const u = online2d.get(k);
+        return u ? { key: k, on: true, where: "2d", st: statusOf(u) } : { key: k, on: false };
+      }));
+    });
+    // Báo nhanh cho bạn ấy (nếu đang online) là có lời mời / đã đồng ý — máy bên kia đọc lại Firebase
+    safe(socket, "w3:friend:ping", d => {
+      const m = me(socket); if (!m || !d) return;
+      const now = Date.now(); if (now - (m.pingAt || 0) < 800) return; m.pingAt = now;
+      const t = byKey.get(str(d.toKey, 60));
+      if (t) io.to(t.socketId).emit("w3:friend:ping", { fromKey: m.key, name: m.name, cls: m.className, kind: ["req", "acc", "del"].includes(d.kind) ? d.kind : "req" });
+    });
+
+    // ── Nhóm ──
+    safe(socket, "w3:party:invite", (d, ack) => {
+      const reply = typeof ack === "function" ? ack : () => {};
+      const m = me(socket); if (!m || !d) return reply({ ok: false, reason: "no_join" });
+      const t = d.toKey ? byKey.get(str(d.toKey, 60)) : [...memberOf.values()].find(x => x.sid === Number(d.to));
+      if (!t || t === m) return reply({ ok: false, reason: "gone" });
+      let P = partyOfPid(m.playerId);
+      if (P && P.members.includes(t.playerId)) return reply({ ok: false, reason: "already" });
+      if (P && P.members.length >= PARTY_MAX) return reply({ ok: false, reason: "full" });
+      if (!P) P = newParty(m.playerId);
+      const now = Date.now();
+      if (now - (P.invAt.get(t.playerId) || 0) < 5000) return reply({ ok: false, reason: "fast" });
+      P.invAt.set(t.playerId, now);
+      io.to(t.socketId).emit("w3:party:invite", { id: P.id, from: m.name, fromCls: m.className, fromKey: m.key, size: P.members.length });
+      pushParty(P);
+      reply({ ok: true });
+    });
+    safe(socket, "w3:party:answer", (d, ack) => {
+      const reply = typeof ack === "function" ? ack : () => {};
+      const m = me(socket); if (!m || !d) return reply({ ok: false });
+      const P = parties.get(Number(d.id));
+      const inv = P && P.invAt.get(m.playerId);
+      if (!P || !inv || Date.now() - inv > PARTY_INV_MS) return reply({ ok: false, reason: "expired" });
+      P.invAt.delete(m.playerId);
+      const leader = memberOf.get(P.leader);
+      if (!d.yes) { if (leader) io.to(leader.socketId).emit("w3:party:note", { text: `${m.name} chưa vào nhóm lúc này.` }); return reply({ ok: true }); }
+      if (P.members.length >= PARTY_MAX) return reply({ ok: false, reason: "full" });
+      const old = partyOfPid(m.playerId); if (old && old !== P) leaveParty(m.playerId, "left");
+      P.members.push(m.playerId); partyOf.set(m.playerId, P.id); P.off.delete(m.playerId);
+      noteParty(P, `${m.name} đã vào nhóm!`);
+      pushParty(P);
+      reply({ ok: true });
+    });
+    safe(socket, "w3:party:leave", () => { const m = me(socket); if (m) leaveParty(m.playerId, "left"); });
+    safe(socket, "w3:party:kick", d => {
+      const m = me(socket); const P = m && partyOfPid(m.playerId); if (!P || P.leader !== m.playerId || !d) return;
+      const t = byKey.get(str(d.key, 60)); const pid = t ? t.playerId : P.members.find(p => keyOfPid(p) === str(d.key, 60));
+      if (pid && pid !== m.playerId && P.members.includes(pid)) leaveParty(pid, "kicked");
+    });
+    safe(socket, "w3:party:lead", d => {
+      const m = me(socket); const P = m && partyOfPid(m.playerId); if (!P || P.leader !== m.playerId || !d) return;
+      const t = byKey.get(str(d.key, 60)); if (t && P.members.includes(t.playerId)) { P.leader = t.playerId; noteParty(P, `${t.name} giờ là trưởng nhóm.`); pushParty(P); }
+    });
+
+    // ── Cùng nhóm đánh quái: chuyển tiếp nguyên gói (đã giới hạn cỡ) cho các bạn cùng nhóm ──
+    safe(socket, "w3:coop", d => {
+      const m = me(socket); const P = m && partyOfPid(m.playerId); if (!P || !d || typeof d !== "object") return;
+      const now = Date.now();
+      if (now - (m.coopWin || 0) > 1000) { m.coopWin = now; m.coopN = 0; }
+      if (++m.coopN > 12) return;
+      let js; try { js = JSON.stringify(d); } catch (e) { return; }
+      if (js.length > 2500) return;
+      const toKey = str(d.toKey, 60);
+      for (const pid of P.members) {
+        if (pid === m.playerId) continue;
+        const x = memberOf.get(pid); if (!x || (toKey && x.key !== toKey)) continue;
+        io.to(x.socketId).emit("w3:coop", { ...d, fromKey: m.key, fromSid: m.sid, fromName: m.name });
+      }
     });
 
     // Số người trên từng map (nút chọn lớp)
@@ -265,6 +419,20 @@ module.exports = function attachWorld3D(io, ctx) {
         if (!u || !u.connected) { removeMember(m); continue; }
         const st = statusOf(u);
         if (st !== m.lastStatus) { m.lastStatus = st; io.to(sockRoom(m.room)).emit("w3:status", { sid: m.sid, status: st }); }
+      }
+      // nhóm: mất kết nối quá 60 giây thì rời nhóm; lời mời quá 30 giây thì huỷ; gửi vị trí các bạn cùng nhóm
+      const now = Date.now();
+      for (const P of [...parties.values()]) {
+        for (const [pid, t] of P.invAt) if (now - t > PARTY_INV_MS) P.invAt.delete(pid);
+        for (const pid of [...P.members]) {
+          if (memberOf.get(pid)) { P.off.delete(pid); continue; }
+          if (!P.off.has(pid)) { P.off.set(pid, now); pushParty(P); }
+          else if (now - P.off.get(pid) > PARTY_OFF_MS) leaveParty(pid, "off");
+        }
+        if (!parties.has(P.id)) continue;
+        if (P.members.length === 1 && !P.invAt.size) { partyOf.delete(P.members[0]); const y = memberOf.get(P.members[0]); if (y) io.to(y.socketId).emit("w3:party", null); parties.delete(P.id); continue; }
+        const pos = P.members.map(pid => memberOf.get(pid)).filter(Boolean).map(x => [x.key, r1(x.x), r1(x.z), x.room === "world" ? 1 : 0, x.sid, x.lastStatus || "idle"]);
+        for (const pid of P.members) { const x = memberOf.get(pid); if (x && pos.length > 1) io.to(x.socketId).volatile.emit("w3:party:pos", pos); }
       }
     } catch (e) { console.error("[w3 status]", e); }
   }, 1000);
